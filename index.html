@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>운송장 스캐너</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;padding:16px}
+    .card{border:1px solid #e5e7eb;border-radius:16px;padding:16px;margin-bottom:16px;box-shadow:0 1px 3px rgba(0,0,0,.05)}
+    label{display:block;font-size:14px;color:#374151;margin:8px 0 4px}
+    input,select,button,textarea{width:100%;padding:12px;border:1px solid #d1d5db;border-radius:12px;font-size:16px}
+    button{cursor:pointer}
+    #preview{width:100%;max-height:50vh;background:#000;border-radius:12px}
+    .row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+    .muted{color:#6b7280;font-size:12px;margin-top:6px}
+    .ok{color:#065f46}
+    .err{color:#991b1b}
+  </style>
+  <!-- ZXing (바코드/QR 다중 포맷) -->
+  <script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.20.0/umd/index.min.js"></script>
+</head>
+<body>
+  <h2>운송장 스캐너</h2>
+  <div class="card">
+    <video id="preview" playsinline></video>
+    <div class="muted">카메라 허용을 눌러주세요. (아이폰: 사파리 주소창 왼쪽 AA → 사이트 설정에서 카메라 허용)</div>
+    <div class="row" style="margin-top:12px">
+      <button id="btn-start">카메라 시작</button>
+      <button id="btn-stop">중지</button>
+    </div>
+    <div id="scan-status" class="muted"></div>
+  </div>
+
+  <div class="card">
+    <form id="form">
+      <label>운송장번호 (스캔 시 자동입력)</label>
+      <input id="invoice_no" name="invoice_no" placeholder="스캔 또는 수동 입력" required />
+
+      <div class="row">
+        <div>
+          <label>상품코드/SKU</label>
+          <input id="sku" name="sku" placeholder="예: MIX210T" />
+        </div>
+        <div>
+          <label>수량</label>
+          <input id="qty" name="qty" type="number" min="1" value="1" required />
+        </div>
+      </div>
+
+      <label>동작</label>
+      <select id="action" name="action">
+        <option value="IN">입고(IN)</option>
+        <option value="OUT">출고(OUT)</option>
+      </select>
+
+      <label>메모</label>
+      <textarea id="memo" name="memo" rows="2" placeholder="비고(옵션)"></textarea>
+
+      <button type="submit" style="margin-top:12px">시트로 전송</button>
+      <div id="post-status" class="muted"></div>
+    </form>
+  </div>
+
+  <script>
+    // ★ 여기 Apps Script 웹앱 URL 붙여넣기 ★
+    const WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbwRDGwNpUelC-l8sdJeBr7FXlbtQL1xgaLuLB4MPsMctaW_Jn9szhYs_jLHaKGXjQV-/exec";
+
+    const { BrowserMultiFormatReader } = ZXing;
+    const codeReader = new BrowserMultiFormatReader();
+    let currentDeviceId = null;
+
+    const $video = document.getElementById('preview');
+    const $status = document.getElementById('scan-status');
+    const $btnStart = document.getElementById('btn-start');
+    const $btnStop = document.getElementById('btn-stop');
+
+    const $invoice = document.getElementById('invoice_no');
+    const $form = document.getElementById('form');
+    const $postStatus = document.getElementById('post-status');
+
+    async function startCamera() {
+      $status.textContent = '카메라 초기화 중...';
+      try {
+        const devices = await codeReader.listVideoInputDevices();
+        // 후면 카메라 우선 선택(아이폰은 deviceId 노출이 제한될 수 있음)
+        const backCam = devices.find(d => /back|rear|environment/i.test(d.label)) || devices[0];
+        currentDeviceId = backCam?.deviceId || undefined;
+
+        await codeReader.decodeFromVideoDevice(currentDeviceId, $video, (result, err) => {
+          if (result) {
+            $invoice.value = result.getText();
+            $status.innerHTML = `<span class="ok">스캔 성공: ${result.getText()}</span>`;
+            // 1건 스캔 후 일단 멈춤(연속 스캔 원하면 주석 처리)
+            stopCamera();
+          } else if (err && !(err instanceof ZXing.NotFoundException)) {
+            $status.innerHTML = `<span class="err">에러: ${err}</span>`;
+          }
+        });
+      } catch (e) {
+        $status.innerHTML = `<span class="err">카메라 시작 실패: ${e}</span>`;
+      }
+    }
+
+    function stopCamera() {
+      try {
+        codeReader.reset();
+        $status.textContent = '중지됨';
+      } catch (e) {
+        $status.innerHTML = `<span class="err">중지 에러: ${e}</span>`;
+      }
+    }
+
+    $btnStart.addEventListener('click', startCamera);
+    $btnStop.addEventListener('click', stopCamera);
+
+    $form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      $postStatus.textContent = '전송 중...';
+      try {
+        const payload = {
+          invoice_no: $invoice.value.trim(),
+          sku: document.getElementById('sku').value.trim(),
+          qty: Number(document.getElementById('qty').value || 1),
+          action: document.getElementById('action').value,
+          memo: document.getElementById('memo').value.trim(),
+          device: navigator.userAgent
+        };
+        const res = await fetch(WEBHOOK_URL, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(payload)
+        });
+        const json = await res.json();
+        if (json.ok) {
+          $postStatus.innerHTML = '<span class="ok">성공! 구글시트에 기록되었습니다.</span>';
+          // 다음 스캔 대비 입력값 초기화(운송장만 비움)
+          $invoice.value = '';
+          document.getElementById('qty').value = 1;
+          document.getElementById('memo').value = '';
+        } else {
+          $postStatus.innerHTML = `<span class="err">실패: ${JSON.stringify(json)}</span>`;
+        }
+      } catch (err) {
+        $postStatus.innerHTML = `<span class="err">전송 에러: ${err}</span>`;
+      }
+    });
+  </script>
+</body>
+</html>
