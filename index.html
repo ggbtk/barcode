@@ -23,7 +23,7 @@
   <h2>운송장 스캐너</h2>
   <div class="card">
     <video id="preview" playsinline></video>
-    <div class="muted">카메라 허용을 눌러주세요. (아이폰: 사파리 주소창 왼쪽 AA → 사이트 설정에서 카메라 허용)</div>
+    <div class="muted">카메라 허용을 눌러주세요. (아이폰: 사파리 주소창 왼쪽 aA → 사이트 설정 → 카메라 허용)</div>
     <div class="row" style="margin-top:12px">
       <button id="btn-start">카메라 시작</button>
       <button id="btn-stop">중지</button>
@@ -62,12 +62,26 @@
   </div>
 
   <script>
-    // ★ 여기 Apps Script 웹앱 URL 붙여넣기 ★
+    // ★ Apps Script 웹앱 URL (반드시 /exec)
     const WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbwRDGwNpUelC-l8sdJeBr7FXlbtQL1xgaLuLB4MPsMctaW_Jn9szhYs_jLHaKGXjQV-/exec";
 
-    const { BrowserMultiFormatReader } = ZXing;
-    const codeReader = new BrowserMultiFormatReader();
-    let currentDeviceId = null;
+    const { BrowserMultiFormatReader, DecodeHintType, BarcodeFormat, NotFoundException } = ZXing;
+
+    // 바코드만 우선 읽고 싶다면 포맷 제한(원하면 주석 해제)
+    const hints = new Map();
+    hints.set(DecodeHintType.POSSIBLE_FORMATS, [
+      BarcodeFormat.CODE_128,  // 운송장 바코드 주력
+      BarcodeFormat.CODE_39,
+      BarcodeFormat.EAN_13,
+      BarcodeFormat.EAN_8,
+      BarcodeFormat.UPC_A
+      // 필요시 QR까지 읽으려면 BarcodeFormat.QR_CODE 추가
+    ]);
+
+    const codeReader = new BrowserMultiFormatReader(hints);
+
+    let currentDeviceId = localStorage.getItem('scanner_device_id') || null;
+    let scanning = false; // 중복 콜백 방지
 
     const $video = document.getElementById('preview');
     const $status = document.getElementById('scan-status');
@@ -79,40 +93,102 @@
     const $postStatus = document.getElementById('post-status');
 
     async function startCamera() {
+      if (scanning) return;
       $status.textContent = '카메라 초기화 중...';
+      scanning = true;
+
+      // 1) 후면 강제 시도 (일부 iOS에서 exact가 실패하면 catch로 폴백)
+      try {
+        await codeReader.decodeFromConstraints(
+          {
+            audio: false,
+            video: {
+              facingMode: { exact: 'environment' },
+              width: { ideal: 1280 },
+              height: { ideal: 720 }
+            }
+          },
+          $video,
+          onScan
+        );
+        $status.textContent = '후면 카메라 사용 중';
+        // deviceId 기억(가능한 경우)
+        storeCurrentDeviceId();
+        return;
+      } catch (e) {
+        // 무시하고 장치목록 기반 폴백으로 진행
+      }
+
+      // 2) 장치목록에서 후면 우선, 이전 deviceId 재사용
       try {
         const devices = await codeReader.listVideoInputDevices();
-        // 후면 카메라 우선 선택(아이폰은 deviceId 노출이 제한될 수 있음)
-        const backCam = devices.find(d => /back|rear|environment/i.test(d.label)) || devices[0];
-        currentDeviceId = backCam?.deviceId || undefined;
 
-        await codeReader.decodeFromVideoDevice(currentDeviceId, $video, (result, err) => {
-          if (result) {
-          let text = result.getText();
-          // 숫자만 추출 (10자리 이상 연속된 숫자 찾기)
-          const match = text.match(/\d{10,}/);
-          if (match) {
-            text = match[0]; // 첫 번째 숫자 덩어리만 사용
-          }
-          $invoice.value = text;
-          $status.innerHTML = `<span class="ok">스캔 성공: ${text}</span>`;
-            stopCamera();
-          } else if (err && !(err instanceof ZXing.NotFoundException)) {
-            $status.innerHTML = `<span class="err">에러: ${err}</span>`;
-          }
-        });
-      } catch (e) {
-        $status.innerHTML = `<span class="err">카메라 시작 실패: ${e}</span>`;
+        let selected = null;
+
+        // (a) 이전 deviceId 재사용
+        if (currentDeviceId && devices.some(d => d.deviceId === currentDeviceId)) {
+          selected = devices.find(d => d.deviceId === currentDeviceId);
+        }
+
+        // (b) 라벨로 후면 추정
+        if (!selected) {
+          selected = devices.find(d => /back|rear|environment/i.test(d.label));
+        }
+
+        // (c) 폴백: 첫 장치
+        if (!selected) selected = devices[0];
+
+        currentDeviceId = selected?.deviceId || null;
+        if (currentDeviceId) localStorage.setItem('scanner_device_id', currentDeviceId);
+
+        await codeReader.decodeFromVideoDevice(currentDeviceId, $video, onScan);
+        $status.textContent = selected?.label ? `카메라: ${selected.label}` : '카메라 시작';
+      } catch (err) {
+        scanning = false;
+        $status.innerHTML = `<span class="err">카메라 시작 실패: ${err}</span>`;
       }
     }
 
     function stopCamera() {
       try {
-        codeReader.reset();
+        codeReader.reset(); // ZXing 리셋
+        const stream = $video.srcObject;
+        if (stream && stream.getTracks) {
+          stream.getTracks().forEach(t => t.stop()); // 완전 종료
+        }
+        $video.srcObject = null;
         $status.textContent = '중지됨';
       } catch (e) {
         $status.innerHTML = `<span class="err">중지 에러: ${e}</span>`;
+      } finally {
+        scanning = false;
       }
+    }
+
+    function onScan(result, err) {
+      if (result) {
+        // 결과 문자열에서 10자리 이상 연속 숫자만 추출 → 운송장번호만 사용
+        let text = result.getText();
+        const m = text.match(/\d{10,}/);
+        if (m) text = m[0];
+        $invoice.value = text;
+        $status.innerHTML = `<span class="ok">스캔 성공: ${text}</span>`;
+        stopCamera(); // 1건 스캔 후 멈춤 (연속 스캔 원하면 이 줄 주석 처리)
+      } else if (err && !(err instanceof NotFoundException)) {
+        $status.innerHTML = `<span class="err">에러: ${err}</span>`;
+      }
+    }
+
+    async function storeCurrentDeviceId() {
+      try {
+        const track = $video.srcObject?.getVideoTracks?.()[0];
+        const settings = track?.getSettings?.();
+        const id = settings?.deviceId || settings?.cameraId;
+        if (id) {
+          currentDeviceId = id;
+          localStorage.setItem('scanner_device_id', id);
+        }
+      } catch {}
     }
 
     $btnStart.addEventListener('click', startCamera);
@@ -121,6 +197,7 @@
     $form.addEventListener('submit', async (e) => {
       e.preventDefault();
       $postStatus.textContent = '전송 중...';
+
       try {
         const payload = {
           invoice_no: $invoice.value.trim(),
@@ -130,27 +207,46 @@
           memo: document.getElementById('memo').value.trim(),
           device: navigator.userAgent
         };
+
+        // 표준 전송
         const res = await fetch(WEBHOOK_URL, {
           method: 'POST',
           headers: {'Content-Type': 'text/plain;charset=UTF-8'},
           body: JSON.stringify(payload)
         });
+
         if (!res.ok) {
-          const t = await res.text().catch(()=>'');
+          const t = await res.text().catch(()=> '');
           throw new Error(`HTTP ${res.status} ${res.statusText} - ${t.slice(0,200)}`);
         }
+
         const json = await res.json();
         if (json.ok) {
           $postStatus.innerHTML = '<span class="ok">성공! 구글시트에 기록되었습니다.</span>';
-          // 다음 스캔 대비 입력값 초기화(운송장만 비움)
+          // 다음 스캔 대비 일부 초기화
           $invoice.value = '';
           document.getElementById('qty').value = 1;
           document.getElementById('memo').value = '';
         } else {
           $postStatus.innerHTML = `<span class="err">실패: ${JSON.stringify(json)}</span>`;
         }
+
       } catch (err) {
-        $postStatus.innerHTML = `<span class="err">전송 에러: ${err}</span>`;
+        // 인앱 브라우저 등에서 막히는 경우가 있어 폴백 옵션 (원하면 주석 해제)
+        // try {
+        //   await fetch(WEBHOOK_URL, {
+        //     method: 'POST',
+        //     mode: 'no-cors',
+        //     headers: {'Content-Type': 'text/plain;charset=UTF-8'},
+        //     body: JSON.stringify(payload),
+        //     keepalive: true
+        //   });
+        //   $postStatus.innerHTML = '<span class="ok">전송 시도 완료(인앱 브라우저). 시트에서 기록을 확인하세요.</span>';
+        // } catch(e2) {
+        //   $postStatus.innerHTML = `<span class="err">전송 실패: ${e2.message || e2}</span>`;
+        //   return;
+        // }
+        $postStatus.innerHTML = `<span class="err">전송 에러: ${err.message || err}</span>`;
       }
     });
   </script>
