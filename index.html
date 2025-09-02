@@ -88,9 +88,14 @@
 
         await codeReader.decodeFromVideoDevice(currentDeviceId, $video, (result, err) => {
           if (result) {
-            $invoice.value = result.getText();
-            $status.innerHTML = `<span class="ok">스캔 성공: ${result.getText()}</span>`;
-            // 1건 스캔 후 일단 멈춤(연속 스캔 원하면 주석 처리)
+          let text = result.getText();
+          // 숫자만 추출 (10자리 이상 연속된 숫자 찾기)
+          const match = text.match(/\d{10,}/);
+          if (match) {
+            text = match[0]; // 첫 번째 숫자 덩어리만 사용
+          }
+          $invoice.value = text;
+          $status.innerHTML = `<span class="ok">스캔 성공: ${text}</span>`;
             stopCamera();
           } else if (err && !(err instanceof ZXing.NotFoundException)) {
             $status.innerHTML = `<span class="err">에러: ${err}</span>`;
